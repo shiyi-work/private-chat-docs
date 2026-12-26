@@ -1,0 +1,70 @@
+name: Project PR CI
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited]
+  merge_group:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: project-pr-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Project PR CI
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: 检出待合并的提交
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 校验提交与项目内容
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          # 验证文档索引、围栏闭合、UTF-8 解码和仓库内相对路径。
+          python3 -I - <<'PY'
+          from pathlib import Path
+          import re
+          from urllib.parse import unquote, urlsplit
+
+          root = Path.cwd()
+          required = {"development-tasks.md", "private-server-migration.md", "版本记录.md"}
+          index = set()
+          for path in sorted(root.glob("*.md")):
+              source = path.read_text(encoding="utf-8-sig")
+              if not source.strip() or "\x00" in source or not re.search(r"(?m)^#\s+\S", source):
+                  raise SystemExit(f"{path.name} 内容为空或缺少标题")
+              fence = None
+              for n, line in enumerate(source.splitlines(), 1):
+                  marker = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
+                  if marker:
+                      if fence is None:
+                          fence = marker[1]
+                      elif line.strip() == marker[1] and marker[1].startswith(fence):
+                          fence = None
+                      continue
+                  if fence is not None:
+                      continue
+                  prose = re.sub(r"(`+).*?\1", "", line)
+                  for link in re.findall(r"\]\(([^)\s]+)\)", prose):
+                      url = urlsplit(link)
+                      if url.scheme or url.netloc or not url.path:
+                          continue
+                      target = (path.parent / unquote(url.path)).resolve()
+                      if not target.is_relative_to(root) or not target.exists():
+                          raise SystemExit(f"{path.name} 第 {n} 行的本地链接无效")
+                      if path.name == "README.md":
+                          index.add(target.relative_to(root).as_posix())
+              if fence:
+                  raise SystemExit(f"{path.name} 的代码围栏未闭合")
+          if not required <= index:
+              raise SystemExit("README 未完整索引迁移方案、开发任务和版本记录")
+          print("文档结构和本地链接核验通过")
+          PY
