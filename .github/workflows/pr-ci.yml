@@ -3,6 +3,7 @@ name: Project PR CI
 on:
   pull_request:
     branches: [main]
+    # synchronize 覆盖提交更新，edited 覆盖改投 main 等元数据变更。
     types: [opened, synchronize, reopened, edited]
   merge_group:
     branches: [main]
@@ -23,48 +24,104 @@ jobs:
       - name: 检出待合并的提交
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: 校验提交与项目内容
+        env:
+          QUEUE_SHA: ${{ github.event.merge_group.head_sha }}
         shell: bash
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          # 验证文档索引、围栏闭合、UTF-8 解码和仓库内相对路径。
-          python3 -I - <<'PY'
-          from pathlib import Path
+          if [[ "$GITHUB_EVENT_NAME" == "merge_group" ]]; then
+            test "$GITHUB_SHA" = "$QUEUE_SHA"
+          fi
+          # 只在临时环境安装指定版本和摘要的解析器，不从项目导入代码。
+          tools=$(mktemp -d)
+          python3 -I -m venv "$tools/venv"
+          cat > "$tools/requirements.txt" <<'REQ'
+          markdown-it-py==4.4.0 --hash=sha256:54aabf22be5c222fb6267aa11bed4c616658c7cee1ba0dc9bd87a1e3258395ad
+          mdurl==0.1.2 --hash=sha256:84008a41e51615a49fc9966191ff91509e3c40b939176e643fd50a5c2196b8f8
+          REQ
+          "$tools/venv/bin/python" -I -m pip --isolated --disable-pip-version-check install -q --no-cache-dir --only-binary=:all: --require-hashes -r "$tools/requirements.txt"
+          "$tools/venv/bin/python" -I -B - <<'PY'
           import re
+          import subprocess
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
           from urllib.parse import unquote, urlsplit
 
+          from markdown_it import MarkdownIt
+          from markdown_it.tree import SyntaxTreeNode
+
+          parser = MarkdownIt("commonmark")
+
+
+          def check(root, path, text):
+              if not text.strip() or "\0" in text:
+                  raise ValueError("文档为空或含非法字符")
+              index = set()
+              title = False
+              code = set()
+              for node in SyntaxTreeNode(parser.parse(text)).walk():
+                  if node.type == "heading" and node.tag == "h1" and node.level == 0:
+                      title |= any(n.content.strip() for n in node.walk() if n.type in ("text", "code_inline"))
+                  if node.type in ("code_block", "fence"):
+                      start, end = node.map
+                      # Markdown 允许未闭合围栏延伸到文末。本项目要求有独立的闭合行。
+                      lines = node.content.count("\n") + int(bool(node.content) and not node.content.endswith("\n"))
+                      if node.type == "fence" and end - start != lines + 2:
+                          raise ValueError("代码围栏未闭合")
+                      code.update(range(start, end))
+                  if node.type not in ("link", "image"):
+                      continue
+                  url = urlsplit(node.attrs["href" if node.type == "link" else "src"])
+                  if url.scheme or url.netloc or not url.path:
+                      continue
+                  rel = unquote(url.path, errors="strict")
+                  base = root if rel.startswith("/") else path.parent
+                  target = (base / rel.lstrip("/")).resolve()
+                  if not target.is_relative_to(root) or not target.exists():
+                      raise ValueError("本地链接失效或越出仓库")
+                  index.add(target.relative_to(root).as_posix())
+              if path == root / "README.md" and not title:
+                  raise ValueError("README 缺少非空一级标题")
+              for number, line in enumerate(text.split("\n")):
+                  if number not in code and re.match(r"^(?:<{7}|>{7})(?:\s|$)", line):
+                      raise ValueError("正文中有未解决的合并冲突")
+
+              return index
+
+          # 仅使用临时样例，不将仓库正文、链接或异常内容写入日志。
+          with TemporaryDirectory() as tmp:
+              root = Path(tmp).resolve()
+              (root / "docs").mkdir()
+              (root / "docs/API(v2).md").touch()
+              check(root, root / "README.md", "# 文档\n[说明](docs/API(v2).md)\n~~~\n<<<<<<< HEAD\n~~~~")
+              check(root, root / "docs/page.md", "[根](/docs/API(v2).md) [外部](//example.com/x)")
+              tick = chr(96)
+              check(root, root / "README.md", "# 文档\n" + tick + "[例](missing.md)" + tick)
+              for bad in ("~~~\n# 示例\n~~~", "#\n正文", "# 标题\n~~~", "# 标题\n<<<<<<< HEAD",
+                          "# 标题\n[说明](missing.md)", '# 标题\n[说明](missing.md "详情")',
+                          "# 标题\n[根](/docs/missing.md)", "# 标题\n![图](/missing.png)", "# 标题\n[越界](../)"):
+                  try:
+                      check(root, root / "README.md", bad)
+                  except ValueError:
+                      continue
+                  raise SystemExit("Markdown 反例未被拦截")
+
           root = Path.cwd()
-          required = {"development-tasks.md", "private-server-migration.md", "版本记录.md"}
-          index = set()
-          for path in sorted(root.glob("*.md")):
-              source = path.read_text(encoding="utf-8-sig")
-              if not source.strip() or "\x00" in source or not re.search(r"(?m)^#\s+\S", source):
-                  raise SystemExit(f"{path.name} 内容为空或缺少标题")
-              fence = None
-              for n, line in enumerate(source.splitlines(), 1):
-                  marker = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
-                  if marker:
-                      if fence is None:
-                          fence = marker[1]
-                      elif line.strip() == marker[1] and marker[1].startswith(fence):
-                          fence = None
-                      continue
-                  if fence is not None:
-                      continue
-                  prose = re.sub(r"(`+).*?\1", "", line)
-                  for link in re.findall(r"\]\(([^)\s]+)\)", prose):
-                      url = urlsplit(link)
-                      if url.scheme or url.netloc or not url.path:
-                          continue
-                      target = (path.parent / unquote(url.path)).resolve()
-                      if not target.is_relative_to(root) or not target.exists():
-                          raise SystemExit(f"{path.name} 第 {n} 行的本地链接无效")
-                      if path.name == "README.md":
-                          index.add(target.relative_to(root).as_posix())
-              if fence:
-                  raise SystemExit(f"{path.name} 的代码围栏未闭合")
-          if not required <= index:
-              raise SystemExit("README 未完整索引迁移方案、开发任务和版本记录")
-          print("文档结构和本地链接核验通过")
+          files = subprocess.check_output(["git", "ls-files", "-z", "--", "*.md"]).decode().split("\0")
+          if "README.md" not in files:
+              raise SystemExit("缺少 README.md")
+          for i, name in enumerate(filter(None, files), 1):
+              path = root / name
+              try:
+                  if path.is_symlink() or not path.resolve().is_relative_to(root):
+                      raise ValueError("无效路径")
+                  index = check(root, path, path.read_text(encoding="utf-8-sig"))
+                  if name == "README.md" and not {"development-tasks.md", "private-server-migration.md", "版本记录.md"} <= index:
+                      raise ValueError("索引不完整")
+              except Exception:
+                  raise SystemExit(f"第 {i} 份 Markdown 未通过结构、冲突或链接检查，请本地核验") from None
+          print(f"回归样例及 {len(files) - 1} 份 Markdown 校验通过")
           PY
